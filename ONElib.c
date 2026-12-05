@@ -2429,7 +2429,7 @@ void oneWriteLine (OneFile *vf, char t, I64 listLen, void *listBuf)
       // write the line character
       
       x = li->binaryTypePack;   //  Binary line code + compression flags
-      if (li->isUseListCodec)
+      if (__atomic_load_n (&li->isUseListCodec, __ATOMIC_ACQUIRE))  // set by another thread
         x |= 0x01;
       fputc (x, vf->f);
       ++vf->byte ;
@@ -2480,33 +2480,31 @@ void oneWriteLine (OneFile *vf, char t, I64 listLen, void *listBuf)
 		die ("ONE write error: failed to write list field %d listLen %lld listSize %lld listBuf %lx",
 		     li->listField, listLen, listSize, listBuf);
 	      vf->byte += listSize;
-	      if (li->listCodec != NULL)
-		{ vcAddToTable (li->listCodec, listSize, listBuf);
-		  li->listTack += listSize;
-		  
-		  if (li->listTack > vf->codecTrainingSize)
-		    { if (vf->share == 0)
-			{ vcCreateCodec (li->listCodec, 1);
-			  li->isUseListCodec = true;
-			}
-		      else
-			{ OneFile  *ms;
-			  OneInfo *lx;
-			  
-			  if (vf->share < 0)
-			    { ms = vf + vf->share;
-			      lx = ms->info[(int) t]; 
+
+		{ OneFile *ms = NULL;
+
+		  //  With threads, the thread that trains the shared codec frees the other threads'
+		  //    codecs under ms->listLock and points them at the shared one, so add to this
+		  //    thread's codec under the same lock, and only while it is still in training.
+
+		  if (vf->share != 0)
+		    { ms = (vf->share < 0) ? vf + vf->share : vf;
+		      pthread_mutex_lock(&ms->listLock);
+		    }
+
+		  if (li->listCodec != NULL && ! li->isUseListCodec)
+		    { vcAddToTable (li->listCodec, listSize, listBuf);
+		      li->listTack += listSize;
+
+		      if (li->listTack > vf->codecTrainingSize)
+			{ if (vf->share == 0)
+			    { vcCreateCodec (li->listCodec, 1);
+			      li->isUseListCodec = true;
 			    }
 			  else
-			    { ms = vf;
-			      lx = li;
-			    }
-			  
-			  pthread_mutex_lock(&ms->listLock);
-			  
-			  if ( ! li->isUseListCodec)
-			    
-			    { if (vf->share < 0)
+			    { OneInfo *lx = (vf->share < 0) ? ms->info[(int) t] : li;
+
+			      if (vf->share < 0)
 				{ lx->listTack += li->listTack;
 				  li->listTack = 0;
 				}
@@ -2520,15 +2518,17 @@ void oneWriteLine (OneFile *vf, char t, I64 listLen, void *listBuf)
 				      ms[i].info[(int) t]->listCodec = lx->listCodec;
 				      vcDestroy (m);
 				    }
-				  lx->isUseListCodec = true;
+				  //  release: a thread that reads the flag set also reads the new codec
+				  __atomic_store_n (&lx->isUseListCodec, true, __ATOMIC_RELEASE);
 				  for (i = 1; i < ms->share; i++)
-				    ms[i].info[(int) t]->isUseListCodec = true;
+				    __atomic_store_n (&ms[i].info[(int) t]->isUseListCodec, true, __ATOMIC_RELEASE);
 				}
 			    }
-			  
-			  pthread_mutex_unlock(&ms->listLock);
 			}
 		    }
+
+		  if (ms != NULL)
+		    pthread_mutex_unlock(&ms->listLock);
 		}
 	    }
 	}
